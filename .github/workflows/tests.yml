@@ -1,0 +1,49 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [quick, smoke, full, matrix, huge]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+      - name: Prepare
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq clang sqlite3
+          sudo sysctl -w vm.max_map_count=262144
+          lscpu | grep 'Model name'
+          grep -owE 'pdpe1gb|avx2|avx512[a-z0-9_]*|bmi2' /proc/cpuinfo | sort -u | tr '\n' ' '; echo
+      - name: Reserve one 1 GiB huge page
+        id: hugepage
+        if: matrix.suite == 'huge'
+        run: |
+          dir=/sys/kernel/mm/hugepages/hugepages-1048576kB
+          echo 1 | sudo tee "$dir/nr_hugepages" || true
+          grep -i huge /proc/meminfo
+          if [ "$(cat "$dir/free_hugepages" 2>/dev/null || echo 0)" -ge 1 ]; then
+            echo ok=true >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning title=huge suite skipped::The runner could not reserve a 1 GiB huge page, no huge page test ran"
+            echo "huge suite skipped, no 1 GiB huge page on this runner" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Build
+        if: matrix.suite != 'huge' || steps.hugepage.outputs.ok == 'true'
+        run: make -C tests -j"$(nproc)"
+      - name: Run
+        if: matrix.suite != 'huge' || steps.hugepage.outputs.ok == 'true'
+        run: bash tests/run.sh ${{ matrix.suite }}
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: logs-${{ matrix.suite }}
+          path: tests/build/logs

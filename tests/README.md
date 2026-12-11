@@ -71,3 +71,9 @@ live blocks that overlap are reported the moment the second one is returned.
 Every block is filled with a seeded pattern over its whole usable size and
 verified before it is freed or reallocated. A failing run prints its seed, for example
 `random_single 123 1000000`, and the same seed reproduces it.
+
+## GitHub Actions
+
+`.github/workflows/tests.yml` runs every suite on each push and pull request,
+one parallel job per suite. The huge job reserves one 1 GiB page first and skips
+its tests when the runner cannot.
