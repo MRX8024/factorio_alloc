@@ -1,0 +1,291 @@
+// Unity build of the allocator with test introspection, it sees every static
+// in factorio_alloc.c
+#define FA_TESTING
+#include "../../factorio_alloc.c"
+
+#include <stdarg.h>
+
+#include "fa_test_api.h"
+
+static int test_errors;
+
+static void test_report(const char *fmt, ...) {
+    test_errors++;
+    if (test_errors > 20) return;
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+    (void)!write(2, buf, (size_t)n);
+}
+
+static int test_page_bm_free(uint32_t p) {
+    return (int)((page_bm_l2[p >> 6] >> (p & 63U)) & 1ULL);
+}
+
+static int test_page_quarantined(uint32_t p) {
+    return __atomic_load_n(&slice_state[p >> 14], __ATOMIC_ACQUIRE) == 3;
+}
+
+static uint32_t test_arena_pages[MAX_ARENAS];
+
+static void test_check_tails(uint32_t head, uint32_t npages, uint8_t tail_kind) {
+    for (uint32_t k = 1; k < npages; k++) {
+        PageMeta *tm = &page_metas[head + k];
+        if (tm->kind != tail_kind || tm->head_page != head) {
+            test_report("[fa-check] page %u: bad tail of %u (kind %u head %u)\n",
+                        head + k, head, tm->kind, tm->head_page);
+        }
+        if (test_page_bm_free(head + k)) {
+            test_report("[fa-check] page %u: tail of %u marked free in page bitmap\n", head + k, head);
+        }
+    }
+}
+
+static void test_check_slab(uint32_t p, uint32_t spages) {
+    PageMeta *pm = &page_metas[p];
+    uint16_t aid = pm->arena_id;
+    if (aid >= next_arena || aid >= MAX_ARENAS) {
+        test_report("[fa-check] slab %u: arena id %u out of range\n", p, aid);
+        return;
+    }
+    Arena *a = &arenas[aid];
+    test_arena_pages[aid] += spages;
+    size_t data_bytes = (size_t)pm->num_slots * a->slot_size + pm->base_bias;
+    if (pm->num_slots == 0 || data_bytes > ((size_t)spages << PAGE_SHIFT)) {
+        test_report("[fa-check] slab %u: %u slots of %u B with bias %u overflow %u pages\n",
+                    p, pm->num_slots, a->slot_size, pm->base_bias, spages);
+        return;
+    }
+    if (!pm->bm) {
+        test_report("[fa-check] slab %u: missing bitmap\n", p);
+        return;
+    }
+    uint32_t nw = (pm->num_slots + 63U) >> 6;
+    if (pm->bm[-1] < nw) {
+        test_report("[fa-check] slab %u: bitmap capacity %lu below %u words\n",
+                    p, (unsigned long)pm->bm[-1], nw);
+        return;
+    }
+    uint32_t free_bits = 0;
+    for (uint32_t w = 0; w < nw; w++) {
+        uint64_t word = pm->bm[w];
+        uint32_t rem = pm->num_slots & 63U;
+        if (w == nw - 1U && rem != 0U && (word & ~((1ULL << rem) - 1ULL)) != 0) {
+            test_report("[fa-check] slab %u: free bits beyond num_slots\n", p);
+        }
+        if (w < pm->hint_word && word != 0) {
+            test_report("[fa-check] slab %u: free bit in word %u below hint %u\n", p, w, pm->hint_word);
+        }
+        free_bits += (uint32_t)__builtin_popcountll(word);
+    }
+    if (free_bits != pm->free_count) {
+        test_report("[fa-check] slab %u: bitmap has %u free slots, free_count says %u\n",
+                    p, free_bits, pm->free_count);
+    }
+    if (pm->free_count > pm->num_slots) {
+        test_report("[fa-check] slab %u: free_count %u above num_slots %u\n", p, pm->free_count, pm->num_slots);
+    }
+    int in_heap = pm->heap_pos < a->avail_len && a->avail_heap[pm->heap_pos] == p;
+    if (pm->free_count > 0 && !in_heap) {
+        test_report("[fa-check] slab %u: has free slots but is not in the arena heap\n", p);
+    }
+    if (pm->free_count == 0 && in_heap) {
+        test_report("[fa-check] slab %u: full but still in the arena heap\n", p);
+    }
+}
+
+static void test_check_arenas(void) {
+    uint32_t count = next_arena;
+    if (count > MAX_ARENAS) {
+        test_report("[fa-check] next_arena %u above MAX_ARENAS %u\n", count, (uint32_t)MAX_ARENAS);
+        count = MAX_ARENAS;
+    }
+    for (uint32_t aid = 0; aid < count; aid++) {
+        Arena *a = &arenas[aid];
+        if (a->live_pages != test_arena_pages[aid]) {
+            test_report("[fa-check] arena %u: live_pages %u but slabs cover %u pages\n",
+                        aid, a->live_pages, test_arena_pages[aid]);
+        }
+        for (uint32_t i = 0; i < a->avail_len; i++) {
+            uint32_t pidx = a->avail_heap[i];
+            if (pidx >= pool_total_pages) {
+                test_report("[fa-check] arena %u: heap entry %u out of range\n", aid, pidx);
+                continue;
+            }
+            PageMeta *pm = &page_metas[pidx];
+            if (pm->kind != KIND_SLAB_HEAD || pm->arena_id != aid || pm->heap_pos != i || pm->free_count == 0) {
+                test_report("[fa-check] arena %u: bad heap entry %u at %u\n", aid, pidx, i);
+            }
+            if (i > 0 && a->avail_heap[(i - 1U) >> 1] > pidx) {
+                test_report("[fa-check] arena %u: heap order broken at %u\n", aid, i);
+            }
+        }
+    }
+}
+
+static void test_check_lists(void) {
+    for (int bk = 0; bk < META_BUCKETS; bk++) {
+        uint32_t n = 0;
+        for (void *it = meta_freelists[bk]; it; it = *(void **)it) {
+            if (++n > (1U << 24)) {
+                test_report("[fa-check] meta free list %d looks cyclic\n", bk);
+                break;
+            }
+        }
+    }
+    uint32_t n = 0;
+    for (WtlsCache *c = wtls_free_list; c; c = c->next_free) {
+        if (++n > (1U << 24)) {
+            test_report("[fa-check] WtlsCache free list looks cyclic\n");
+            break;
+        }
+    }
+    uint32_t live = 0;
+    for (uint32_t i = 0; os_table && i < os_cap; i++) {
+        void *up = os_table[i].user_ptr;
+        if (up && up != OS_TOMBSTONE) live++;
+    }
+    if (live != os_count) {
+        test_report("[fa-check] os table holds %u entries, os_count says %u\n", live, os_count);
+    }
+}
+
+// Returns the number of broken invariants, call only while no other thread
+// allocates. allow_fork_leaks accepts ownerless pages left by a fork.
+static int test_check_heap(int allow_fork_leaks) {
+    ensure_init();
+    atfork_prepare();
+    test_errors = 0;
+    memset(test_arena_pages, 0, sizeof(test_arena_pages));
+
+    uint32_t live = 0;
+    uint32_t leaked = 0;
+    uint32_t used_end = 0;
+    for (uint32_t p = 0; p < pool_total_pages;) {
+        PageMeta *pm = &page_metas[p];
+        uint8_t kind = pm->kind;
+        if (test_page_quarantined(p)) {
+            if (kind != KIND_FREE || test_page_bm_free(p)) {
+                test_report("[fa-check] page %u: quarantined but kind %u bitmap free %d\n",
+                            p, kind, test_page_bm_free(p));
+            }
+            p++;
+            continue;
+        }
+        if (kind == KIND_FREE || (allow_fork_leaks && kind == KIND_LARGE_TAIL && pm->head_page < pool_total_pages &&
+                                  page_metas[pm->head_page].kind == KIND_FREE)) {
+            if (!test_page_bm_free(p)) {
+                if (allow_fork_leaks) leaked++;
+                else test_report("[fa-check] page %u: kind FREE but allocated in page bitmap\n", p);
+            }
+            p++;
+            continue;
+        }
+        if (test_page_bm_free(p)) {
+            test_report("[fa-check] page %u: kind %u but free in page bitmap\n", p, kind);
+        }
+        uint32_t npages;
+        if (kind == KIND_SLAB_HEAD) {
+            npages = pm->slab_pages;
+        } else if (kind == KIND_LARGE_HEAD) {
+            npages = pm->free_count;
+        } else {
+            test_report("[fa-check] page %u: orphan tail kind %u head %u\n", p, kind, pm->head_page);
+            p++;
+            continue;
+        }
+        if (npages == 0 || npages > pool_total_pages - p || pm->head_page != p) {
+            test_report("[fa-check] page %u: bad head (kind %u pages %u head %u)\n",
+                        p, kind, npages, pm->head_page);
+            p++;
+            continue;
+        }
+        if (kind == KIND_SLAB_HEAD) {
+            test_check_tails(p, npages, KIND_SLAB_TAIL);
+            test_check_slab(p, npages);
+        } else {
+            test_check_tails(p, npages, KIND_LARGE_TAIL);
+            if (((size_t)pm->base_bias) >= ((size_t)npages << PAGE_SHIFT)) {
+                test_report("[fa-check] span %u: bias %u beyond %u pages\n", p, pm->base_bias, npages);
+            }
+        }
+        live += npages;
+        used_end = p + npages;
+        p += npages;
+    }
+    if (live + leaked != pool_live_pages) {
+        test_report("[fa-check] %u pages in use and %u leaked, pool_live_pages says %u\n",
+                    live, leaked, pool_live_pages);
+    }
+    if (used_end > pool_high_water) {
+        test_report("[fa-check] page %u in use above high water %u\n", used_end, pool_high_water);
+    }
+    for (uint32_t w = 0; w < (pool_total_pages + 63U) >> 6; w++) {
+        int l1 = (int)((page_bm_l1[w >> 6] >> (w & 63U)) & 1ULL);
+        if ((page_bm_l2[w] != 0) != l1) {
+            test_report("[fa-check] page bitmap summary wrong for word %u\n", w);
+        }
+    }
+    if (pool_total_pages & 63U) {
+        uint64_t past = page_bm_l2[pool_total_pages >> 6] & (~0ULL << (pool_total_pages & 63U));
+        if (past) test_report("[fa-check] pages past the pool end are free in the page bitmap\n");
+    }
+    test_check_arenas();
+    test_check_lists();
+
+    int errs = test_errors;
+    atfork_parent();
+    return errs;
+}
+
+int fa_test_check_heap(void) {
+    return test_check_heap(0);
+}
+
+int fa_test_check_heap_after_fork(void) {
+    return test_check_heap(1);
+}
+
+int fa_test_arena_of(const void *p) {
+    uintptr_t off = (uintptr_t)p - (uintptr_t)pool_base;
+    if (!pool_base || off >= __atomic_load_n(&pool_size, __ATOMIC_ACQUIRE)) return -1;
+    uint32_t pidx = (uint32_t)(off >> PAGE_SHIFT);
+    uint8_t kind = page_metas[pidx].kind;
+    if (kind != KIND_SLAB_HEAD && kind != KIND_SLAB_TAIL) return -1;
+    return page_metas[page_metas[pidx].head_page].arena_id;
+}
+
+int fa_test_arena_dedicated(int aid) {
+    if (aid < 0 || aid >= (int)next_arena) return 0;
+    return !arenas[aid].is_nursery;
+}
+
+int fa_test_class_slots(uint32_t *out, int max) {
+    ensure_init();
+    int n = (int)num_classes;
+    for (int i = 0; i < n && i < max; i++) out[i] = class_slots[i];
+    return n;
+}
+
+void fa_test_info(FaTestInfo *out) {
+    ensure_init();
+    memset(out, 0, sizeof(*out));
+    out->pool_base          = (uint64_t)(uintptr_t)pool_base;
+    out->pool_size          = __atomic_load_n(&pool_size, __ATOMIC_ACQUIRE);
+    out->pool_total_pages   = pool_total_pages;
+    out->pool_live_pages    = __atomic_load_n(&pool_live_pages, __ATOMIC_RELAXED);
+    out->pool_high_water    = __atomic_load_n(&pool_high_water, __ATOMIC_RELAXED);
+    out->pool_is_1gb        = (uint64_t)__atomic_load_n(&pool_is_1gb, __ATOMIC_RELAXED);
+    out->pool_huge_bytes    = __atomic_load_n(&pool_huge_bytes, __ATOMIC_RELAXED);
+    out->meta_bump          = __atomic_load_n(&meta_bump, __ATOMIC_RELAXED);
+    out->next_arena         = __atomic_load_n(&next_arena, __ATOMIC_ACQUIRE);
+    out->num_classes        = num_classes;
+    out->os_count           = __atomic_load_n(&os_count, __ATOMIC_RELAXED);
+    for (uint32_t s = 0; s < MAX_POOL_GB; s++) {
+        if (__atomic_load_n(&slice_state[s], __ATOMIC_ACQUIRE) == 3) out->quarantined_slices++;
+    }
+}

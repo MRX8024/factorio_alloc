@@ -1,0 +1,60 @@
+# factorio_alloc test suite, see README.md in this directory
+CC      ?= gcc
+CXX     ?= g++
+CLANG   ?= clang
+B       := build
+SRC     := ../factorio_alloc.c
+TSRC    := lib/fa_testing.c
+
+LIB_FLAGS := -O3 -march=native -fno-plt -Wall -Wextra -shared -fPIC
+# Tests write the whole usable size, which fortified builds report as overflow
+T_FLAGS   := -O2 -g -fno-builtin -U_FORTIFY_SOURCE -Wall -Wextra -Wno-use-after-free \
+             -Wno-alloc-size-larger-than -Wno-free-nonheap-object -Wno-unused-function -pthread -Ilib
+HEADERS   := $(wildcard lib/*.h)
+
+LIBS  := $(B)/libfa_release.so $(B)/libfa_test.so $(B)/libfa_ubsan.so $(B)/libfa_clang.so \
+         $(B)/libfa_v3.so $(B)/libfa_v4.so
+TESTS := $(addprefix $(B)/,$(basename $(notdir $(wildcard cases/*.c))) cxx_dyn cxx_static)
+
+.PHONY: all test quick full matrix smoke huge clean
+all: $(LIBS) $(TESTS)
+
+# Release build, without test hooks
+$(B)/libfa_release.so: $(SRC) | $(B)
+	$(CC) $(LIB_FLAGS) $< -o $@
+
+# Only disassembled by check_prologue.sh, so they build on any CPU
+$(B)/libfa_v%.so: $(SRC) | $(B)
+	$(CC) $(subst native,x86-64-v$*,$(LIB_FLAGS)) $< -o $@
+
+$(B)/libfa_test.so: $(TSRC) $(SRC) lib/fa_test_api.h | $(B)
+	$(CC) $(LIB_FLAGS) $< -o $@
+
+$(B)/libfa_ubsan.so: $(TSRC) $(SRC) lib/fa_test_api.h | $(B)
+	$(CC) -O1 -g -fno-plt -Wall -Wextra -shared -fPIC \
+	      -fsanitize=undefined -fno-sanitize-recover=all $< -o $@
+
+$(B)/libfa_clang.so: $(TSRC) $(SRC) lib/fa_test_api.h | $(B)
+	$(CLANG) -O3 -march=native -fno-plt -Wall -Wextra -shared -fPIC -Wno-unknown-attributes $< -o $@
+
+$(B)/%: cases/%.c $(HEADERS) | $(B)
+	$(CC) $(T_FLAGS) $< -o $@ -ldl
+
+$(B)/cxx_dyn: cases/cxx.cc $(HEADERS) | $(B)
+	$(CXX) $(T_FLAGS) $< -o $@
+
+# Links libstdc++ statically like the Factorio binary
+$(B)/cxx_static: cases/cxx.cc $(HEADERS) | $(B)
+	$(CXX) $(T_FLAGS) -static-libstdc++ -static-libgcc $< -o $@
+
+$(B):
+	mkdir -p $@
+
+test quick: all
+	./run.sh quick
+
+full matrix smoke huge: all
+	./run.sh $@
+
+clean:
+	rm -rf $(B)
