@@ -220,6 +220,15 @@ static int            cfg_tight_big    = 0;
 static int            cfg_stats        = 0;
 static int            init_state       = 0;
 
+#ifdef FA_TESTING
+static int            test_fail_huge   = 0;  // 1 fails HugeTLB mmap, 2 also fails the THP restore
+#define TEST_FAIL_HUGE    (test_fail_huge >= 1)
+#define TEST_FAIL_RESTORE (test_fail_huge >= 2)
+#else
+#define TEST_FAIL_HUGE    0
+#define TEST_FAIL_RESTORE 0
+#endif
+
 static inline void futex_lock(int *lk) {
     int c = 0;
     if (__builtin_expect(__atomic_compare_exchange_n(lk, &c, 1, 0,
@@ -558,12 +567,14 @@ static int materialize_1g_slices(uint32_t s0, uint32_t s1) {
             continue;
         }
         uint8_t *cur = pool_base + ((size_t)s << 30);
-        void *hp = mmap(cur, slice_1g, PROT_READ | PROT_WRITE,
+        void *hp = TEST_FAIL_HUGE ? MAP_FAILED :
+                   mmap(cur, slice_1g, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_1GB | MAP_POPULATE | MAP_FIXED,
                         -1, 0);
         if (hp == MAP_FAILED) {
             __atomic_store_n(&pool_huge_failed, 1, __ATOMIC_RELAXED);
-            void *rp = mmap(cur, slice_1g, PROT_READ | PROT_WRITE,
+            void *rp = TEST_FAIL_RESTORE ? MAP_FAILED :
+                       mmap(cur, slice_1g, PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
             if (rp != MAP_FAILED) {
                 madvise(cur, slice_1g, MADV_HUGEPAGE);
@@ -977,13 +988,21 @@ static void ensure_init(void) {
             }
         }
 
+        size_t test_pool_bytes = 0;
+#ifdef FA_TESTING
+        test_fail_huge = env_flag("FA_TEST_FAIL_HUGE", 0);
+        int test_pool_mb = env_flag("FA_TEST_POOL_MB", 0);
+        if (test_pool_mb > (int)(MAX_POOL_GB << 10)) test_pool_mb = (int)(MAX_POOL_GB << 10);
+        if (test_pool_mb > 0) test_pool_bytes = (size_t)test_pool_mb << 20;
+#endif
+
         uint8_t *base = NULL;
         size_t mapped_sz = 0;
         if (target_proc) {
             static const uint64_t try_gb[] = { MAX_POOL_GB, 64ULL, 32ULL, 16ULL, 8ULL, 4ULL, 1ULL };
             size_t align_1g = 1ULL << 30;
             for (size_t i = 0; i < sizeof(try_gb) / sizeof(try_gb[0]); i++) {
-                size_t total_sz = (size_t)try_gb[i] << 30;
+                size_t total_sz = test_pool_bytes ? test_pool_bytes : (size_t)try_gb[i] << 30;
                 void *raw = mmap(NULL, total_sz + align_1g, PROT_READ | PROT_WRITE,
                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
                 if (raw != MAP_FAILED) {
