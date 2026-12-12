@@ -35,10 +35,11 @@
 // - Call-site promotion (up to 8192 arenas) with 256B PC locality bucketing
 //   to co-locate sibling constructor allocations (e.g. Left & Right TransportLines)
 // - Exact binary min-heap per arena + lowest-bit slab bitmap compaction +
+//   next-fit within the current slab (FA_NEXT_FIT) +
 //   single-slab recycle hysteresis (prevents 0->1->0 scratch pool_lock thrashing)
 // - Lock-free per-arena TLS magazine for worker threads only (eliminates cross-core
-//   spinlock bouncing during multi-threaded simulation while keeping main-thread
-//   save-load spatial bitmap ordering 100% intact)
+//   spinlock bouncing during multi-threaded simulation while keeping the
+//   main-thread slab placement order intact)
 // - 64B cache-line alignment (>= 240 B) + odd-64B anti-aliasing (>= 512 B) +
 //   4 KiB L1d coloring on even-64B / small slabs
 // ============================================================================
@@ -88,14 +89,17 @@ typedef struct __attribute__((aligned(64))) {
     uint32_t  avail_cap;
     uint32_t  live_pages;
     uint32_t  peak_pages;
-    uint32_t  slabs_minted;
-    uint32_t  color_seq;
+    uint32_t  cur_pidx;       // slab of the previous allocation
+    uint32_t  cur_slot;
     uintptr_t caller_pc;
+    uint16_t  color_seq;
+    uint8_t   slabs_minted;   // saturates at 5, only the geometric slab growth reads it
     uint8_t   base_class;
     uint8_t   min_slab_pages;
     uint8_t   is_nursery;
     uint8_t   no_color;
 } Arena;
+_Static_assert(sizeof(Arena) == 64, "Arena must remain 64 bytes");
 
 typedef struct {
     uint64_t key;             // ((uint64_t)(bclass + 1) << 48) | (pc & 0xFFFFFFFFFFFF)
@@ -113,8 +117,8 @@ static __thread __attribute__((tls_model("initial-exec"))) TlsPcEntry tls_pc_cac
 
 // Lock-free per-arena TLS magazine for worker threads only (!tls_is_main):
 // eliminates cross-core Arena spinlock bouncing on mid-tick worker scratch allocs
-// (<= 8256 B) while keeping main-thread save-load lowest-address spatial bitmap
-// ordering 100% intact. Uses an 8-byte initial-exec TLS pointer; table carved lazily.
+// (<= 8256 B) while keeping the main-thread slab placement order intact.
+// Uses an 8-byte initial-exec TLS pointer; table carved lazily.
 #define WTLS_BUCKETS 64
 #define WTLS_DEPTH   16
 typedef struct {
@@ -217,6 +221,7 @@ static int            cfg_a48          = 0;
 static int            cfg_a600         = 1;
 static int            cfg_allow_8b     = 0;
 static int            cfg_tight_big    = 0;
+static int            cfg_next_fit     = 1;  // keep filling the previous slab in slot order
 static int            cfg_stats        = 0;
 static int            init_state       = 0;
 
@@ -808,7 +813,9 @@ static void init_arena(uint16_t aid, uint8_t bclass, uint32_t slot_size,
     a->live_pages     = 0;
     a->peak_pages     = 0;
     a->slabs_minted   = 0;
-    a->color_seq      = (uint32_t)aid * 17U;
+    a->color_seq      = (uint16_t)(aid * 17U);
+    a->cur_pidx       = 0xFFFFFFFFU;
+    a->cur_slot       = 0;
     a->caller_pc      = pc;
     a->base_class     = bclass;
     a->min_slab_pages = (slot_size <= 1024U) ? 1U : (uint8_t)MED_SLAB_PAGES;
@@ -946,6 +953,7 @@ static void ensure_init(void) {
         cfg_a600         = env_flag("FA_A600",         1);
         cfg_allow_8b     = env_flag("FA_ALLOW_8B",     0);
         cfg_tight_big    = env_flag("FA_TIGHT",        0);
+        cfg_next_fit     = env_flag("FA_NEXT_FIT",     1);
         cfg_stats        = target_proc ? env_flag("FA_STATS", 0) : 0;
 
         if (cfg_pc_shift < 0) cfg_pc_shift = 0;
@@ -1260,7 +1268,7 @@ static void on_exit_stats(void) {
     char buf[2560];
     int pos = snprintf(buf, sizeof(buf),
         "\n[FA] huge: %.1f GiB (%s) / %.1f GiB virtual | peak-live: %.1f MiB | high-water: %.1f MiB | meta: %.1f MiB | arenas: %u/%u | wrap-misses: %u | "
-        "flags: lazy=%d a64=%d odd64=%d pcsh=%d ckb=%d ecol=%d hyst=%d wtls=%d\n",
+        "flags: lazy=%d a64=%d odd64=%d pcsh=%d ckb=%d ecol=%d hyst=%d wtls=%d nf=%d\n",
         (double)(is_1gb ? hbytes : psize) / (1024.0 * 1024.0 * 1024.0),
         is_1gb ? "1GiB hugetlb" : "2MiB THP",
         (double)psize / (1024.0 * 1024.0 * 1024.0),
@@ -1270,7 +1278,7 @@ static void on_exit_stats(void) {
         na, MAX_ARENAS,
         __atomic_load_n(&stat_wrap_misses, __ATOMIC_RELAXED),
         cfg_lazy, cfg_align64, cfg_odd64, cfg_pc_shift, cfg_color_kb,
-        cfg_even_color, cfg_recycle_hyst, cfg_wtls);
+        cfg_even_color, cfg_recycle_hyst, cfg_wtls, cfg_next_fit);
 
     uint16_t top[15];
     int top_n = 0;
@@ -1714,26 +1722,55 @@ static void *arena_alloc(uint16_t aid, size_t req_size, int zero) {
         __atomic_store_n(&pm->kind, KIND_SLAB_HEAD, __ATOMIC_RELEASE);
 
         arena_heap_push(a, pidx);
-        a->slabs_minted++;
+        if (a->slabs_minted < 5U) a->slabs_minted++;
         a->live_pages += spages;
         if (a->live_pages > a->peak_pages) a->peak_pages = a->live_pages;
     } else {
         pidx = a->avail_heap[0];
+        // Stay on the slab of the previous allocation while it has room.
+        // cur_pidx is reset under the arena lock once that slab empties, so it is always ours
+        if (cfg_next_fit && a->cur_pidx != 0xFFFFFFFFU) {
+            PageMeta *cm = &page_metas[a->cur_pidx];
+            if (cm->free_count > 0U) pidx = a->cur_pidx;
+        }
     }
 
     PageMeta *pm = &page_metas[pidx];
     uint64_t *bm = pm->bm;
-    uint32_t w = pm->hint_word;
     uint32_t nw = (pm->num_slots + 63U) >> 6;
-    while (w < nw && bm[w] == 0) w++;
-    if (__builtin_expect(w >= nw, 0)) {
-        futex_unlock(&a->lock);
-        abort();
+    uint32_t w, b;
+    if (cfg_next_fit && pidx == a->cur_pidx) {
+        // Continue after the previous slot and wrap around
+        uint32_t s0 = a->cur_slot + 1U;
+        if (s0 >= pm->num_slots) s0 = 0;
+        w = s0 >> 6;
+        uint64_t bits = bm[w] & (~0ULL << (s0 & 63U));
+        uint32_t steps = 0;
+        while (!bits) {
+            if (__builtin_expect(++steps > nw, 0)) {
+                futex_unlock(&a->lock);
+                abort();
+            }
+            if (++w >= nw) w = 0;
+            bits = bm[w];
+        }
+        b = (uint32_t)__builtin_ctzll(bits);
+        bm[w] &= ~(1ULL << b);
+        if (w == pm->hint_word && bm[w] == 0) pm->hint_word = (uint16_t)(w + 1U);
+    } else {
+        w = pm->hint_word;
+        while (w < nw && bm[w] == 0) w++;
+        if (__builtin_expect(w >= nw, 0)) {
+            futex_unlock(&a->lock);
+            abort();
+        }
+        uint64_t bits = bm[w];
+        b = (uint32_t)__builtin_ctzll(bits);
+        bm[w] = bits & (bits - 1ULL);
+        pm->hint_word = (uint16_t)(bm[w] ? w : (w + 1U));
     }
-    uint64_t bits = bm[w];
-    uint32_t b = (uint32_t)__builtin_ctzll(bits);
-    bm[w] = bits & (bits - 1ULL);
-    pm->hint_word = (uint16_t)(bm[w] ? w : (w + 1U));
+    a->cur_pidx = pidx;
+    a->cur_slot = (w << 6) + b;
     if (--pm->free_count == 0) {
         arena_heap_remove(a, pidx);
     }
@@ -1850,6 +1887,8 @@ static void arena_free_direct(uintptr_t off, uint32_t pidx, uint32_t head, PageM
     if (fc == 1U) {
         arena_heap_push(a, head);
     }
+    // An empty slab restarts at slot 0, and a recycled one must not stay the cursor
+    if (fc == pm->num_slots && a->cur_pidx == head) a->cur_pidx = 0xFFFFFFFFU;
     // Recycle completely empty slabs back to the lowest-address global page pool.
     // With cfg_recycle_hyst=1, retain a single initial slab of small scratch arenas
     // (peak_pages <= min_slab_pages) so 0->1->0 scratch arenas never thrash pool_lock + bitmap refills,
