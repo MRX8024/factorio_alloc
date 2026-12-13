@@ -70,6 +70,8 @@ suite_quick() {
     run "fork"                                600 libfa_test.so $T -- $B/fork 300
     run "thread_churn"                        600 libfa_test.so $T -- $B/thread_churn 20000
     run "callsite_promotion"                  600 libfa_test.so $T -- $B/callsite_promotion
+    run "next_fit"                            300 libfa_test.so $T -- $B/next_fit
+    run "next_fit FA_NEXT_FIT=0"              300 libfa_test.so $T FA_NEXT_FIT=0 -- $B/next_fit
     run "stack_realign"                       300 libfa_test.so $T -- $B/stack_realign
     run "pool_exhaustion 64 MiB pool"         600 libfa_test.so $T FA_TEST_POOL_MB=64 -- $B/pool_exhaustion
     run "hugepage simulated failure"          300 libfa_test.so $T FA_TEST_POOL_MB=4096 FA_POOL_GB=2 FA_TEST_FAIL_HUGE=1 -- $B/hugepage fail
@@ -135,6 +137,7 @@ MATRIX=(
     "FA_PC_SHIFT=16"
     "FA_UNWRAP=0"
     "FA_STATS=1"
+    "FA_NEXT_FIT=0"
     "FA_WTLS=0 FA_PROMOTE=0 FA_GEOM_SLAB=0 FA_COLOR=0 FA_ODD64=0 FA_ALIGN64=0"
 )
 
@@ -155,6 +158,8 @@ suite_matrix() {
         run "[$flags] cxx_static"                 300 libfa_test.so $T $flags -- $B/cxx_static
         # shellcheck disable=SC2086
         run "[$flags] stack_realign"              300 libfa_test.so $T $flags -- $B/stack_realign
+        # shellcheck disable=SC2086
+        run "[$flags] next_fit"                   300 libfa_test.so $T $flags -- $B/next_fit
     done
 }
 

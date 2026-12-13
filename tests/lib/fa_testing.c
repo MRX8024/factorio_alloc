@@ -110,6 +110,13 @@ static void test_check_arenas(void) {
             test_report("[fa-check] arena %u: live_pages %u but slabs cover %u pages\n",
                         aid, a->live_pages, test_arena_pages[aid]);
         }
+        if (a->cur_pidx != 0xFFFFFFFFU) {
+            PageMeta *cm = a->cur_pidx < pool_total_pages ? &page_metas[a->cur_pidx] : NULL;
+            if (!cm || cm->kind != KIND_SLAB_HEAD || cm->arena_id != aid || a->cur_slot >= cm->num_slots) {
+                test_report("[fa-check] arena %u: next fit cursor %u slot %u is not a slab of this arena\n",
+                            aid, a->cur_pidx, a->cur_slot);
+            }
+        }
         for (uint32_t i = 0; i < a->avail_len; i++) {
             uint32_t pidx = a->avail_heap[i];
             if (pidx >= pool_total_pages) {
