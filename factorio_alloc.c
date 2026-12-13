@@ -1192,9 +1192,11 @@ static void ensure_init(void) {
         pool_base = base;
         __atomic_store_n(&pool_size, mapped_sz, __ATOMIC_RELEASE);
         __atomic_store_n(&init_state, 2, __ATOMIC_RELEASE);
-
+        int cfg_inherit       = env_flag("FA_INHERIT",       0);
+        int cfg_inherit_stats = env_flag("FA_INHERIT_STATS", 0);
         if (target_proc) {
-            unsetenv("LD_PRELOAD");
+            if (!cfg_inherit)       unsetenv("LD_PRELOAD");
+            if (!cfg_inherit_stats) unsetenv("FA_STATS");
         }
     } else {
         while (__atomic_load_n(&init_state, __ATOMIC_ACQUIRE) != 2) {
