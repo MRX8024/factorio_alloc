@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+# factorio_alloc test runner, see README.md
+set -u
+cd "$(dirname "$0")"
+B=build
+MODE=${1:-quick}
+LOG=$B/logs
+mkdir -p "$LOG"
+
+# Never claim 1 GiB pages unless a test asks for them explicitly
+export FA_POOL_GB=-1
+
+# Dumping a process with a reserved pool takes minutes
+ulimit -c 0
+
+pass=0
+fail=0
+skip=0
+failed=()
+
+# run NAME TIMEOUT LIB [VAR=value...] -- command
+# Variables go through env so only the final program is preloaded,
+# a preloaded timeout would strip LD_PRELOAD otherwise
+run() {
+    local name=$1 limit=$2 lib=$3
+    shift 3
+    local vars=()
+    while [ "$1" != "--" ]; do
+        vars+=("$1")
+        shift
+    done
+    shift
+    local preload=()
+    [ "$lib" != none ] && preload=("LD_PRELOAD=$PWD/$B/$lib")
+    local log="$LOG/$(printf '%s' "$name" | tr -c 'A-Za-z0-9_.=' '_').log"
+    local t0=$SECONDS
+    if timeout -k 10 "$limit" env "${preload[@]}" "${vars[@]}" "$@" >"$log" 2>&1; then
+        pass=$((pass + 1))
+        printf '  PASS  %-58s %4ds\n' "$name" $((SECONDS - t0))
+    else
+        local rc=$?
+        fail=$((fail + 1))
+        failed+=("$name")
+        printf '  FAIL  %-58s %4ds  exit %d, log %s\n' "$name" $((SECONDS - t0)) "$rc" "$log"
+        tail -n 15 "$log" | sed 's/^/        /'
+    fi
+}
+
+T=FA_FORCE_INIT=1
+
+suite_quick() {
+    echo "== entry point prologues"
+    run "no stack realignment in entry points" 60 none -- ./check_prologue.sh \
+        $B/libfa_release.so $B/libfa_v3.so $B/libfa_v4.so $B/libfa_clang.so
+
+    echo "== baseline, the tests themselves under glibc"
+    run "glibc api"                           300 none -- $B/api
+    run "glibc random_single seed 1"          300 none -- $B/random_single 1 100000
+    run "glibc random_threads seed 1"         300 none -- $B/random_threads 1 4 8 20000
+    run "glibc cxx_static"                    300 none -- $B/cxx_static
+
+    echo "== test build, target process"
+    run "api"                                 300 libfa_test.so $T -- $B/api
+    run "invalid_free"                        300 libfa_test.so $T -- $B/invalid_free
+    for seed in 1 2 3 4; do
+        run "random_single seed $seed"            600 libfa_test.so $T -- $B/random_single $seed 200000
+    done
+    run "random_threads seed 1"               600 libfa_test.so $T -- $B/random_threads 1 12 8 40000
+    run "random_threads seed 2 16 threads"    600 libfa_test.so $T -- $B/random_threads 2 6 16 20000
+    run "fork"                                600 libfa_test.so $T -- $B/fork 300
+    run "thread_churn"                        600 libfa_test.so $T -- $B/thread_churn 20000
+    run "callsite_promotion"                  600 libfa_test.so $T -- $B/callsite_promotion
+    run "stack_realign"                       300 libfa_test.so $T -- $B/stack_realign
+    run "pool_exhaustion 64 MiB pool"         600 libfa_test.so $T FA_TEST_POOL_MB=64 -- $B/pool_exhaustion
+    run "hugepage simulated failure"          300 libfa_test.so $T FA_TEST_POOL_MB=4096 FA_POOL_GB=2 FA_TEST_FAIL_HUGE=1 -- $B/hugepage fail
+    run "hugepage simulated quarantine"       300 libfa_test.so $T FA_TEST_POOL_MB=4096 FA_POOL_GB=2 FA_TEST_FAIL_HUGE=2 -- $B/hugepage quarantine
+    run "cxx_dyn"                             300 libfa_test.so $T -- $B/cxx_dyn
+    run "cxx_static"                          300 libfa_test.so $T -- $B/cxx_static
+
+    echo "== test build, non target process (4 GiB pool, no hooks into the environment)"
+    run "non-target api"                      300 libfa_test.so -- $B/api
+    run "non-target random_single seed 5"     600 libfa_test.so -- $B/random_single 5 200000
+    run "non-target random_threads seed 3"    600 libfa_test.so -- $B/random_threads 3 6 8 20000
+
+    echo "== release build without test hooks"
+    run "release api"                         300 libfa_release.so $T -- $B/api
+    run "release invalid_free"                300 libfa_release.so $T -- $B/invalid_free
+    run "release stack_realign"               300 libfa_release.so $T -- $B/stack_realign
+    run "release random_single seed 6"        600 libfa_release.so $T -- $B/random_single 6 200000
+    run "release random_threads seed 4"       600 libfa_release.so $T -- $B/random_threads 4 8 8 30000
+    run "release cxx_static"                  300 libfa_release.so $T -- $B/cxx_static
+}
+
+suite_full() {
+    echo "== long randomized runs"
+    for seed in $(seq 100 119); do
+        run "random_single seed $seed 1M ops"     1800 libfa_test.so $T FA_TEST_CHECK_EVERY=100000 -- $B/random_single $seed 1000000
+    done
+    for seed in $(seq 200 207); do
+        run "random_threads seed $seed"           1800 libfa_test.so $T -- $B/random_threads $seed 40 12 40000
+    done
+    run "fork 2000"                           1800 libfa_test.so $T -- $B/fork 2000
+    run "thread_churn 100000"                 1800 libfa_test.so $T -- $B/thread_churn 100000
+
+    for lib in libfa_ubsan.so libfa_clang.so; do
+        echo "== $lib"
+        run "$lib api"                            600 $lib $T -- $B/api
+        run "$lib invalid_free"                   600 $lib $T -- $B/invalid_free
+        run "$lib random_single seed 7"           900 $lib $T -- $B/random_single 7 200000
+        run "$lib random_threads seed 5"          900 $lib $T -- $B/random_threads 5 8 8 20000
+        run "$lib fork"                           900 $lib $T -- $B/fork 200
+        run "$lib callsite_promotion"             900 $lib $T -- $B/callsite_promotion
+        run "$lib stack_realign"                  300 $lib $T -- $B/stack_realign
+        run "$lib pool_exhaustion"                900 $lib $T FA_TEST_POOL_MB=64 -- $B/pool_exhaustion
+        run "$lib cxx_static"                     600 $lib $T -- $B/cxx_static
+    done
+}
+
+MATRIX=(
+    "FA_WTLS=0"
+    "FA_PROMOTE=0"
+    "FA_PROMOTE=2"
+    "FA_GEOM_SLAB=0"
+    "FA_GEOM_SLAB=1"
+    "FA_FULL_RECYCLE=0"
+    "FA_RECYCLE_HYST=0"
+    "FA_ODD64=0 FA_COLOR=0 FA_ALIGN64=0"
+    "FA_ODD64=2 FA_ALIGN64=2"
+    "FA_ALLOW_8B=1"
+    "FA_A48=1 FA_A600=0 FA_TIGHT=1"
+    "FA_COLOR_KB=0 FA_EVEN_COLOR=0"
+    "FA_COLOR_KB=60 FA_EVEN_COLOR=0"
+    "FA_SLACK_COLOR=0"
+    "FA_PC_SHIFT=0"
+    "FA_PC_SHIFT=16"
+    "FA_UNWRAP=0"
+    "FA_STATS=1"
+    "FA_WTLS=0 FA_PROMOTE=0 FA_GEOM_SLAB=0 FA_COLOR=0 FA_ODD64=0 FA_ALIGN64=0"
+)
+
+suite_matrix() {
+    echo "== flag matrix"
+    local i=0
+    for flags in "${MATRIX[@]}"; do
+        i=$((i + 1))
+        # shellcheck disable=SC2086
+        run "[$flags] api"                        300 libfa_test.so $T $flags -- $B/api
+        # shellcheck disable=SC2086
+        run "[$flags] random_single"              600 libfa_test.so $T $flags -- $B/random_single $((300 + i)) 150000
+        # shellcheck disable=SC2086
+        run "[$flags] random_threads"             600 libfa_test.so $T $flags -- $B/random_threads $((400 + i)) 6 8 20000
+        # shellcheck disable=SC2086
+        run "[$flags] invalid_free"               300 libfa_test.so $T $flags -- $B/invalid_free
+        # shellcheck disable=SC2086
+        run "[$flags] cxx_static"                 300 libfa_test.so $T $flags -- $B/cxx_static
+        # shellcheck disable=SC2086
+        run "[$flags] stack_realign"              300 libfa_test.so $T $flags -- $B/stack_realign
+    done
+}
+
+# Runs a real program with and without the allocator and compares the output
+smoke_case() {
+    local name=$1
+    shift
+    local want got kind log
+    want=$(timeout 300 "$@" 2>&1; echo "exit $?")
+    log="$LOG/smoke_$(printf '%s' "$name" | tr -c 'A-Za-z0-9_.=' '_')"
+    if [ "${want##*$'\n'}" != "exit 0" ]; then
+        fail=$((fail + 1))
+        failed+=("smoke $name")
+        printf '%s\n' "$want" >"$log.want"
+        printf '  FAIL  %-58s fails without the allocator too, log %s\n' "smoke $name" "$log.want"
+        printf '%s\n' "$want" | tail -n 5 | sed 's/^/        /'
+        return
+    fi
+    # Target mode covers the main process only, non target mode also covers
+    # child processes such as cc1, which inherit LD_PRELOAD
+    for kind in target non-target; do
+        local mode_var=()
+        [ "$kind" = target ] && mode_var=("$T")
+        got=$(timeout 300 env "LD_PRELOAD=$PWD/$B/libfa_release.so" "${mode_var[@]}" "$@" 2>&1; echo "exit $?")
+        if [ "$want" = "$got" ]; then
+            pass=$((pass + 1))
+            printf '  PASS  %-58s\n' "smoke $name ($kind)"
+        else
+            fail=$((fail + 1))
+            failed+=("smoke $name ($kind)")
+            printf '%s\n' "$want" >"$log.want"
+            printf '%s\n' "$got" >"$log.$kind.got"
+            printf '  FAIL  %-58s output differs, log %s\n' "smoke $name ($kind)" "$log.$kind.got"
+            printf '        with allocator (first lines)\n'
+            printf '%s\n' "$got" | head -n 5 | sed 's/^/          /'
+            diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") | head -n 6 | sed 's/^/        /'
+        fi
+    done
+}
+
+suite_smoke() {
+    echo "== real programs, output must match glibc"
+    smoke_case "python dict and json churn" python3 -I -c '
+import json, hashlib, random
+random.seed(1)
+d = {}
+for i in range(300000):
+    k = random.randrange(50000)
+    d[k] = [random.random() for _ in range(random.randrange(20))]
+    if i % 7 == 0:
+        d.pop(random.randrange(50000), None)
+s = json.dumps(sorted(d.items()))
+print(len(d), hashlib.sha256(s.encode()).hexdigest())'
+    smoke_case "python threads" python3 -I -c '
+import threading, hashlib
+out = []
+def work(n):
+    s = b"".join(bytes([i % 251]) * (i % 500) for i in range(n))
+    out.append(hashlib.md5(s).hexdigest())
+ts = [threading.Thread(target=work, args=(20000 + i,)) for i in range(8)]
+[t.start() for t in ts]; [t.join() for t in ts]
+print(sorted(out))'
+    smoke_case "git log" git -C .. log --oneline -n 50
+    smoke_case "gcc compile" gcc -O2 -fsyntax-only -Wall -Ilib cases/api.c
+    smoke_case "g++ compile" g++ -O2 -fsyntax-only -Ilib cases/cxx.cc
+    if command -v sqlite3 >/dev/null; then
+        smoke_case "sqlite3" sqlite3 :memory: "
+            WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200000)
+            SELECT count(*), sum(length(hex(randomblob(x % 300)))) > 0, max(x) FROM c;
+            CREATE TABLE t(a, b); INSERT INTO t SELECT value, hex(value * 7) FROM generate_series(1, 100000);
+            CREATE INDEX i ON t(b); SELECT count(*), sum(a) FROM t WHERE b LIKE '1%';"
+    fi
+    seq 1 300000 | sed 's/$/ line/' | rev > "$B/sort_input.txt"
+    smoke_case "sort" sort -S 64M "$B/sort_input.txt"
+}
+
+suite_huge() {
+    echo "== real 1 GiB huge page, at most one page at a time"
+    # Reserved pages count as free but belong to another process
+    local dir=/sys/kernel/mm/hugepages/hugepages-1048576kB free_pages resv_pages
+    free_pages=$(cat "$dir/free_hugepages" 2>/dev/null || echo 0)
+    resv_pages=$(cat "$dir/resv_hugepages" 2>/dev/null || echo 0)
+    if [ $((free_pages - resv_pages)) -lt 1 ]; then
+        echo "  SKIP  no unreserved 1 GiB huge page ($free_pages free, $resv_pages reserved)"
+        skip=$((skip + 3))
+        return
+    fi
+    run "hugepage real 1 GiB page"            600 libfa_test.so $T FA_POOL_GB=1 -- $B/hugepage real
+    run "hugepage FA_LAZY=0"                  600 libfa_test.so $T FA_POOL_GB=1 FA_LAZY=0 -- $B/hugepage lazy0
+    run "release random_single on 1 GiB page" 900 libfa_release.so $T FA_POOL_GB=1 -- $B/random_single 8 300000
+}
+
+case "$MODE" in
+    quick)  suite_quick ;;
+    full)   suite_quick; suite_full ;;
+    matrix) suite_matrix ;;
+    smoke)  suite_smoke ;;
+    huge)   suite_huge ;;
+    all)    suite_quick; suite_full; suite_matrix; suite_smoke; suite_huge ;;
+    *)      echo "unknown mode $MODE, use quick, full, matrix, smoke, huge or all"; exit 2 ;;
+esac
+
+echo
+echo "passed $pass, failed $fail, skipped $skip"
+for f in "${failed[@]}"; do echo "  failed: $f"; done
+[ "$fail" -eq 0 ]
